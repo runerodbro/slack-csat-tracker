@@ -1,6 +1,12 @@
 // Rating pipeline: read a conversation's current rating from Intercom, save it,
 // post or update the Slack message, and post or update the streak break.
 //
+// A conversation can be rated more than once: reopened, closed again and rated
+// again. Intercom then gives the rating a new created_at, and it becomes a new
+// rating with its own row and post (key "<conversation>:<created_at>"; the
+// first rating's key is the conversation ID). A change to the same rating
+// (same created_at) updates that rating and its post.
+//
 // Every step can run again safely. A failed Slack call is retried by the queue
 // and picks up where it stopped.
 
@@ -12,12 +18,13 @@ const { topicFields, hasTopic } = require("./topic");
 
 function createRatings({ db, intercom, slack, clock, config, prefs, log = console }) {
   const q = {
-    get: db.prepare("SELECT * FROM ratings WHERE conversation_id = ?"),
+    // The conversation's latest rating.
+    get: db.prepare("SELECT * FROM ratings WHERE conversation_id = ? ORDER BY rating_created_at DESC, rowid DESC LIMIT 1"),
     insert: db.prepare(`
-      INSERT INTO ratings (conversation_id, score, remark, admin_id, admin_name, admin_email,
+      INSERT INTO ratings (rating_key, conversation_id, rating_created_at, score, remark, admin_id, admin_name, admin_email,
                            contact_id, contact_name, contact_email, rated_at, source, closed_by,
                            team_id, team_name, category, product_area, outcome)
-      VALUES (:conversation_id, :score, :remark, :admin_id, :admin_name, :admin_email,
+      VALUES (:rating_key, :conversation_id, :rating_created_at, :score, :remark, :admin_id, :admin_name, :admin_email,
               :contact_id, :contact_name, :contact_email, :rated_at, :source, :closed_by,
               :team_id, :team_name, :category, :product_area, :outcome)`),
     update: db.prepare(`
@@ -26,10 +33,10 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
              contact_email = :contact_email, rated_at = :rated_at, source = :source, closed_by = :closed_by,
              team_id = :team_id, team_name = :team_name, category = :category, product_area = :product_area,
              outcome = :outcome, updated_at = unixepoch()
-      WHERE conversation_id = :conversation_id`),
-    posted: db.prepare("UPDATE ratings SET slack_ts = ?, slack_channel = ?, posted_at = ? WHERE conversation_id = ?"),
-    negPosted: db.prepare("UPDATE ratings SET neg_slack_ts = ?, neg_slack_channel = ? WHERE conversation_id = ?"),
-    negatives: db.prepare(`SELECT rated_at FROM ratings WHERE score <= 3 AND ${COUNTS_SQL} AND conversation_id IS NOT ?`),
+      WHERE rating_key = :rating_key`),
+    posted: db.prepare("UPDATE ratings SET slack_ts = ?, slack_channel = ?, posted_at = ? WHERE rating_key = ?"),
+    negPosted: db.prepare("UPDATE ratings SET neg_slack_ts = ?, neg_slack_channel = ? WHERE rating_key = ?"),
+    negatives: db.prepare(`SELECT rated_at FROM ratings WHERE score <= 3 AND ${COUNTS_SQL} AND rating_key IS NOT ?`),
     firstRating: db.prepare(`SELECT MIN(rated_at) AS first FROM ratings WHERE ${COUNTS_SQL}`),
     getBreak: db.prepare("SELECT * FROM streak_breaks WHERE conversation_id = ?"),
     saveBreak: db.prepare(`
@@ -43,7 +50,7 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
         neg_slack_ts = NULL, neg_slack_channel = NULL`),
     negBreak: db.prepare("UPDATE streak_breaks SET neg_slack_ts = ?, neg_slack_channel = ? WHERE conversation_id = ?"),
     restoreBreak: db.prepare("UPDATE streak_breaks SET restored_at = ? WHERE conversation_id = ?"),
-    setTopic: db.prepare("UPDATE ratings SET category = ?, product_area = ?, outcome = ? WHERE conversation_id = ?"),
+    setTopic: db.prepare("UPDATE ratings SET category = ?, product_area = ?, outcome = ? WHERE rating_key = ?"),
   };
 
   // The separate 1–3 channel, if one is set and it is not the posting channel.
@@ -52,8 +59,9 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
     return channel && channel !== slack.channel() ? channel : null;
   }
 
-  function negativeDates(excludeConversationId = null) {
-    return q.negatives.all(excludeConversationId).map((r) => clock.localDate(r.rated_at));
+  // excludeKey: a rating_key to leave out.
+  function negativeDates(excludeKey = null) {
+    return q.negatives.all(excludeKey).map((r) => clock.localDate(r.rated_at));
   }
 
   function streakStartDate() {
@@ -95,12 +103,12 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
   }
 
   async function syncBreak(row, url) {
-    const brk = q.getBreak.get(row.conversation_id);
+    const brk = q.getBreak.get(row.rating_key);
     const active = brk && !brk.restored_at;
 
     if (isNegative(row.score) && !active) {
       const info = breakInfo({
-        otherNegativeDates: negativeDates(row.conversation_id),
+        otherNegativeDates: negativeDates(row.rating_key),
         startDate: streakStartDate(),
         date: clock.localDate(row.rated_at),
       });
@@ -109,7 +117,7 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
       if (beforeBreak) {
         const date = clock.localDate(row.rated_at);
         const ending = computeStreak({
-          negativeDates: negativeDates(row.conversation_id).filter((d) => d < date),
+          negativeDates: negativeDates(row.rating_key).filter((d) => d < date),
           startDate: streakStartDate(),
           today: date,
         });
@@ -129,7 +137,7 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
       const message = messages.breakMessage({ info: details, rating: row, url });
       const posted = prefs.get().breaks ? await slack.post(message) : null;
       q.saveBreak.run(
-        row.conversation_id,
+        row.rating_key,
         row.rated_at,
         details.length,
         details.isRecord ? 1 : 0,
@@ -141,15 +149,15 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
       const negChannel = negativeChannel();
       if (negChannel) {
         const copy = await slack.post(message, negChannel);
-        q.negBreak.run(copy.ts, copy.channel, row.conversation_id);
+        q.negBreak.run(copy.ts, copy.channel, row.rating_key);
       }
     } else if (!isNegative(row.score) && active) {
-      const stillBroken = negativeDates(row.conversation_id).includes(clock.localDate(brk.broken_at));
+      const stillBroken = negativeDates(row.rating_key).includes(clock.localDate(brk.broken_at));
       const info = { length: brk.length_days };
       const message = messages.restoredMessage({ info, rating: row, url, stillBroken });
       if (brk.slack_ts) await slack.update(brk.slack_ts, message, brk.slack_channel);
       if (brk.neg_slack_ts) await slack.update(brk.neg_slack_ts, message, brk.neg_slack_channel);
-      q.restoreBreak.run(nowSeconds(), row.conversation_id);
+      q.restoreBreak.run(nowSeconds(), row.rating_key);
     }
   }
 
@@ -162,7 +170,12 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
     const id = String(conv.id || conversationId);
     const score = Number(rating.rating);
     const remark = rating.remark || null;
-    const existing = q.get.get(id);
+    // A rating requested after a later close is a new rating, not a change.
+    const latest = q.get.get(id);
+    const createdAt = rating.created_at ?? null;
+    const isNewRating = Boolean(latest) && createdAt != null && latest.rating_created_at != null && createdAt > latest.rating_created_at;
+    const existing = isNewRating ? null : latest;
+    const ratingKey = existing ? existing.rating_key : latest ? `${id}:${createdAt}` : id;
     const changed = Boolean(existing) && (existing.score !== score || (existing.remark || null) !== remark);
     const now = nowSeconds();
 
@@ -200,7 +213,9 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
               contact_email: existing?.contact_email || null,
             };
       row = {
+        rating_key: ratingKey,
         conversation_id: id,
+        rating_created_at: existing ? existing.rating_created_at : createdAt ?? now,
         score,
         remark,
         admin_id: admin ? String(admin.id) : null,
@@ -217,8 +232,12 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
         ...(await teamFields(conv)),
         ...topicFields(conv),
       };
-      if (existing) q.update.run(row);
-      else q.insert.run(row);
+      if (existing) {
+        const { conversation_id, rating_created_at, ...fields } = row; // set once, at insert
+        q.update.run(fields);
+      } else {
+        q.insert.run(row);
+      }
       row = { ...existing, ...row };
     }
 
@@ -232,13 +251,13 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
       const message = messages.ratingMessage({ rating: row, url, assigneeSlackId, change });
       if (needsPost) {
         const posted = await slack.post(message);
-        q.posted.run(posted.ts, posted.channel, nowSeconds(), id);
+        q.posted.run(posted.ts, posted.channel, nowSeconds(), ratingKey);
       } else if (needsUpdate) {
         await slack.update(existing.slack_ts, message, existing.slack_channel);
       }
       if (needsNegPost) {
         const posted = await slack.post(message, negChannel);
-        q.negPosted.run(posted.ts, posted.channel, id);
+        q.negPosted.run(posted.ts, posted.channel, ratingKey);
       } else if (needsNegUpdate) {
         await slack.update(existing.neg_slack_ts, message, existing.neg_slack_channel);
       }
@@ -258,7 +277,7 @@ function createRatings({ db, intercom, slack, clock, config, prefs, log = consol
     if ((!row?.slack_ts && !row?.neg_slack_ts) || row.closed_by === "bot" || hasTopic(row)) return false;
     const topic = topicFields(conv);
     if (!hasTopic(topic)) return false;
-    q.setTopic.run(topic.category, topic.product_area, topic.outcome, id);
+    q.setTopic.run(topic.category, topic.product_area, topic.outcome, row.rating_key);
     const url = await intercom.conversationUrl(id);
     const assigneeSlackId = await slack.userIdByEmail(row.admin_email);
     const message = messages.ratingMessage({ rating: { ...row, ...topic }, url, assigneeSlackId });
