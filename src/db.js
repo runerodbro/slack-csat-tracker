@@ -113,6 +113,55 @@ const MIGRATIONS = [
   ALTER TABLE streak_breaks ADD COLUMN neg_slack_ts TEXT;
   ALTER TABLE streak_breaks ADD COLUMN neg_slack_channel TEXT;
   `,
+  `
+  -- A conversation can be rated more than once: reopened, closed again and
+  -- rated again. Each rating gets its own row. rating_key is the conversation
+  -- ID for its first rating (so older rows and keys elsewhere stay valid) and
+  -- "<conversation_id>:<rating_created_at>" for a later one. rating_created_at
+  -- is Intercom's conversation_rating.created_at, which is new for each rating
+  -- request; for older rows it starts as rated_at. streak_breaks.conversation_id
+  -- holds the rating_key from now on.
+  CREATE TABLE ratings_new (
+    rating_key        TEXT PRIMARY KEY,
+    conversation_id   TEXT NOT NULL,
+    rating_created_at INTEGER,
+    score             INTEGER NOT NULL CHECK (score BETWEEN 1 AND 5),
+    remark            TEXT,
+    admin_id          TEXT,
+    admin_name        TEXT,
+    admin_email       TEXT,
+    contact_id        TEXT,
+    contact_name      TEXT,
+    contact_email     TEXT,
+    rated_at          INTEGER NOT NULL,
+    posted_at         INTEGER,
+    slack_ts          TEXT,
+    source            TEXT NOT NULL DEFAULT 'webhook'
+                      CHECK (source IN ('webhook', 'reconcile', 'backfill')),
+    updated_at        INTEGER NOT NULL DEFAULT (unixepoch()),
+    slack_channel     TEXT,
+    closed_by         TEXT,
+    team_id           TEXT,
+    team_name         TEXT,
+    category          TEXT,
+    product_area      TEXT,
+    outcome           TEXT,
+    neg_slack_ts      TEXT,
+    neg_slack_channel TEXT
+  );
+  INSERT INTO ratings_new (rating_key, conversation_id, rating_created_at, score, remark, admin_id, admin_name,
+    admin_email, contact_id, contact_name, contact_email, rated_at, posted_at, slack_ts, source, updated_at,
+    slack_channel, closed_by, team_id, team_name, category, product_area, outcome, neg_slack_ts, neg_slack_channel)
+  SELECT conversation_id, conversation_id, rated_at, score, remark, admin_id, admin_name,
+    admin_email, contact_id, contact_name, contact_email, rated_at, posted_at, slack_ts, source, updated_at,
+    slack_channel, closed_by, team_id, team_name, category, product_area, outcome, neg_slack_ts, neg_slack_channel
+  FROM ratings;
+  DROP TABLE ratings;
+  ALTER TABLE ratings_new RENAME TO ratings;
+  CREATE INDEX ratings_rated_at ON ratings (rated_at);
+  CREATE INDEX ratings_admin ON ratings (admin_id, rated_at);
+  CREATE INDEX ratings_conversation ON ratings (conversation_id, rating_created_at);
+  `,
 ];
 
 function schemaVersion(db) {

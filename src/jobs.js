@@ -18,13 +18,18 @@ function createJobs({ db, intercom, slack, clock, ratings, queue, prefs, cx, log
   const weekBotRows = db.prepare(
     "SELECT COUNT(*) AS count, AVG(score) AS average FROM ratings WHERE rated_at >= ? AND rated_at < ? AND closed_by = 'bot'",
   );
-  const unclassified = db.prepare("SELECT conversation_id FROM ratings WHERE closed_by IS NULL OR team_id IS NULL");
-  const allRatings = db.prepare("SELECT conversation_id FROM ratings");
+  // classify works from the conversation as Intercom has it now, which only
+  // holds the latest rating, so it only looks at each conversation's latest rating.
+  const LATEST = "rating_created_at = (SELECT MAX(rating_created_at) FROM ratings r2 WHERE r2.conversation_id = ratings.conversation_id)";
+  const unclassified = db.prepare(`SELECT rating_key, conversation_id FROM ratings WHERE (closed_by IS NULL OR team_id IS NULL) AND ${LATEST}`);
+  const allRatings = db.prepare(`SELECT rating_key, conversation_id FROM ratings WHERE ${LATEST}`);
   const setClassified = db.prepare(
     `UPDATE ratings SET closed_by = ?, team_id = ?, team_name = ?, category = ?, product_area = ?, outcome = ?
-     WHERE conversation_id = ?`,
+     WHERE rating_key = ?`,
   );
-  const getRating = db.prepare("SELECT score, remark FROM ratings WHERE conversation_id = ?");
+  const getRating = db.prepare(
+    "SELECT score, remark, rating_created_at FROM ratings WHERE conversation_id = ? ORDER BY rating_created_at DESC, rowid DESC LIMIT 1",
+  );
 
   const celebratedKeys = db.prepare("SELECT run_key FROM scheduled_runs WHERE job = 'celebration'");
   const markCelebrated = db.prepare("INSERT OR IGNORE INTO scheduled_runs (job, run_key) VALUES ('celebration', ?)");
@@ -216,7 +221,8 @@ function createJobs({ db, intercom, slack, clock, ratings, queue, prefs, cx, log
       if (!r || r.rating == null) continue;
       const row = getRating.get(String(conv.id));
       if (queue.has(conv.id)) continue;
-      if (row && row.score === Number(r.rating) && (row.remark || null) === (r.remark || null)) {
+      const newRating = row && r.created_at != null && row.rating_created_at != null && r.created_at > row.rating_created_at;
+      if (row && !newRating && row.score === Number(r.rating) && (row.remark || null) === (r.remark || null)) {
         if (await ratings.refreshTopic(conv)) topics++;
         continue;
       }
@@ -262,7 +268,7 @@ function createJobs({ db, intercom, slack, clock, ratings, queue, prefs, cx, log
         const team = await ratings.teamFields(conv);
         const topic = topicFields(conv);
         setClassified.run(closer, team.team_id, team.team_name, topic.category, topic.product_area, topic.outcome,
-          row.conversation_id);
+          row.rating_key);
         counts[closer]++;
         const label = team.team_name || (team.team_id === "none" ? "No team" : `Team ${team.team_id}`);
         teams[label] = (teams[label] || 0) + 1;

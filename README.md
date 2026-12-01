@@ -28,6 +28,9 @@ post; the comment comes before the topic, so its start stays visible.
 - If the customer changes the rating within the 5 minutes, only the final
   rating is posted.
 - If the rating changes later, the Slack message is updated.
+- If the conversation is reopened, closed again and rated again, that is a new
+  rating: it gets its own post, and both ratings count. The first post stays
+  as it was.
 
 ### Streak
 

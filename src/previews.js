@@ -36,7 +36,8 @@ function createPreviews({ db, ratings, jobs, intercom, slack, clock }) {
   const latest = (where) =>
     db.prepare(`SELECT * FROM ratings WHERE ${where} AND ${COUNTS_SQL} ORDER BY rated_at DESC LIMIT 1`).get();
   const latestBreak = db.prepare("SELECT * FROM streak_breaks ORDER BY broken_at DESC LIMIT 1");
-  const ratingRow = db.prepare("SELECT * FROM ratings WHERE conversation_id = ?");
+  // streak_breaks.conversation_id holds the rating's rating_key.
+  const ratingRow = db.prepare("SELECT * FROM ratings WHERE rating_key = ?");
 
   const positive = () => latest("score >= 4") || { ...SAMPLE, score: 5, remark: "Quick and helpful, thank you!" };
   const negative = () =>

@@ -78,7 +78,10 @@ function celebrateAll(app) {
   for (const key of due?.keys || []) app.db.prepare("INSERT OR IGNORE INTO scheduled_runs (job, run_key) VALUES ('celebration', ?)").run(key);
 }
 
-const rating = (score, created_at = Math.floor(Date.now() / 1000)) => ({
+// Intercom keeps a rating's created_at when the customer changes it; a new
+// rating (after a reopen and a new close) gets a new one.
+const NOW = Math.floor(Date.now() / 1000);
+const rating = (score, created_at = NOW) => ({
   rating: score, remark: null, created_at, contact: { id: "c1" }, teammate: { id: 7 },
 });
 
@@ -785,4 +788,32 @@ test("agents who have left are not named in thanks or the weekly top agents; the
   const thanks = await app.jobs.streakStats(app.ratings.currentStreak().since, { allAgents: true });
   assert.equal(thanks.count, 3);
   assert.deepEqual(thanks.agents.map((a) => a.name), ["Ann"]);
+});
+
+test("a conversation rated again after a reopen gets a second rating and post; a change updates that post", async () => {
+  const { app, state } = setup();
+  const posts = () => state.calls.filter((c) => c.path === "/chat.postMessage");
+  const updates = () => state.calls.filter((c) => c.path === "/chat.update");
+  const first = NOW - 6 * 86400;
+
+  state.rating = rating(5, first);
+  assert.equal(await app.ratings.processConversation("200"), "posted");
+  // Reopened, closed again and rated again: Intercom only has the new rating, with a new created_at.
+  state.rating = rating(4, NOW);
+  assert.equal(await app.ratings.processConversation("200"), "posted");
+  assert.equal(posts().length, 2, "a new post for the second rating");
+  assert.equal(updates().length, 0, "the first post is untouched");
+  const rows = app.db.prepare("SELECT rating_key, score FROM ratings WHERE conversation_id = '200' ORDER BY rating_created_at").all();
+  assert.deepEqual(rows.map((r) => [r.rating_key, r.score]), [["200", 5], [`200:${NOW}`, 4]]);
+
+  // The customer changes the second rating: its post is updated, nothing new.
+  state.rating = rating(5, NOW);
+  assert.equal(await app.ratings.processConversation("200"), "updated");
+  assert.equal(posts().length, 2);
+  assert.equal(updates().at(-1).body.ts, "2", "the second post is the one updated");
+  assert.equal(app.db.prepare("SELECT COUNT(*) AS n FROM ratings").get().n, 2, "both ratings count");
+
+  // Reconcile sees the latest rating as known: nothing to do.
+  state.search = [{ id: "200", conversation_rating: state.rating }];
+  assert.equal(await app.jobs.reconcile(), 0);
 });
